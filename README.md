@@ -63,8 +63,18 @@ Environment > `SCOPES_CONFIG_FILE` (flat JSON, else `<SCOPES_STATE_DIR>/config.j
 | `GET /widgets`, `GET /widget/scope?controls=&measurements=&theme=dark\|light\|transparent` | the operator-screen widget: the scope picture (WebRTC, else HLS, else the snapshot), optionally the mode and update rate and one line of measurements; `frame-ancestors` from `WIDGET_FRAME_ANCESTORS` |
 | `GET /api/v1/measurements` | luma min, max, mean and legal shares; chroma out of range; R′G′B′ out of gamut (per mode, null where the mode has no plane, all null in the vectorscope; also on the WebSocket and as metrics) |
 | `GET /api/v1/events` | WebSocket, status and settings five times a second |
+| `GET /api/v1/traces?profile=low\|high` | WebSocket (Livemotion build): the trace of each update as values for a browser that draws the scope itself, binary messages (below); only captured while someone listens |
 | `GET`, `PUT /api/v1/config`; `GET /api/v1/config/export`, `POST /api/v1/config/import`, `GET /api/v1/config/env` | settings with their origin |
 | `/livez`, `/readyz`, `/metrics` | probes; Prometheus, prefix `mxl_scopes_` |
+
+### Web trace (Livemotion build)
+
+`WS /api/v1/traces` sends, after each update (at most 25 a second; a client still receiving the last one skips the next), one binary message: `LMWT`, the header's length (u32 little endian), a JSON header, then the layers, zlib compressed together (`DecompressionStream("deflate")` in a browser).
+
+- The header: `update`, `profile`, `state` (a state text such as `NO SIGNAL`: no layers then), `layout` and `split_ratio`, `graticule_units`, `range`, `graticule_level`, `graticule_width`, `trace_color`, and `scopes` (one, or two in the split layout: the mode's, then the vectorscope's). A scope: `mode`, `vector`, `zoom`, `width`, `height` (the layers' size), `columns` and `bins` (the histogram's before pooling), `layers` (`name`, `colour`), `panels` (`x`, `width`, `name`, `chroma`, `colour` at full intensity, the graticule `lines` with `code`, `label`, `style`).
+- The layers, `width` × `height` bytes each, rows top first (code 1023, or the vectorscope's largest Cr, at the top; the vectorscope's columns are Cb, its centre the middle; one cell is `1200 / zoom / width` chroma codes): `intensity` (0–255: the display cells, §4.4, through the intensity table: the afterglow, the gap closing and the column weights included) for the panels side by side; the overlays one layer per plane (`plane0`–`plane2`, added in the layer's colour); with `trace_color` `picture` also `r`, `g`, `b`, the colour of each lit pixel at its brightest.
+- `profile`: `low` up to 512 × 256 a panel, `high` up to 1024 × 512 (the brightest cell of each block). About 10 KB (low) or 40 KB (high) a message for a camera picture's luma waveform.
+- Metrics: `mxl_scopes_web_trace_encode_seconds`, `mxl_scopes_web_trace_bytes_total{profile}`.
 
 ## Build
 

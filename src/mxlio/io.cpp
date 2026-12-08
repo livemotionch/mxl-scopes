@@ -388,6 +388,9 @@ struct MediaIo::Impl
         // Hands a picture to the writer: the trace of the analysed counts, or a state picture
         // (no trace). Clears the counts.
         Measurements publishedMeasurements;
+        // The web trace (livemotion): at most kWebMaxHz, only while someone watches it.
+        std::uint64_t webUpdates = 0;
+        auto lastWeb = std::chrono::steady_clock::time_point{};
         auto publishJob = [&](std::string const& captionText, std::string const& stateText) {
             redraw = false;
             accGrains = 0;
@@ -395,8 +398,27 @@ struct MediaIo::Impl
             accCpuMs = 0;
             auto& job = jobs.back();
             auto const t0 = std::chrono::steady_clock::now();
+            auto webProfiles = state.webProfiles();
+            bool const web = !webProfiles.empty() && (!stateText.empty() || t0 - lastWeb >= std::chrono::duration<double>(1.0 / kWebMaxHz));
+            if (!web)
+            {
+                webProfiles.clear();
+            }
+            engine.setWebCapture(webProfiles);
             engine.trace(captionText, stateText, job.trace);
             auto const seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (web)
+            {
+                lastWeb = t0;
+                std::vector<std::shared_ptr<WebTrace const>> traces;
+                ++webUpdates;
+                for (auto& trace : engine.webTraces(stateText))
+                {
+                    trace.update = webUpdates;
+                    traces.push_back(std::make_shared<WebTrace const>(std::move(trace)));
+                }
+                state.setWebTraces(webUpdates, std::move(traces));
+            }
             job.still = engine.stillShared();
             job.stillVersion = engine.stillVersion();
             job.mode = engine.paintParams().settings.mode;

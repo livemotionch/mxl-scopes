@@ -11,6 +11,7 @@
 #include "scope/cpu/dispatch.hpp"
 #include "scope/render.hpp"
 #include "scope/settings.hpp"
+#include "scope/webtrace.hpp"
 #include "scope/workers.hpp"
 
 namespace scopes
@@ -114,6 +115,16 @@ public:
     {
         level_ = level;
     }
+    // The web trace (webtrace.hpp): each trace() that draws counts also captures them for each
+    // of these profiles into web() (in the same order); none: web() is empty after it.
+    void setWebCapture(std::vector<WebProfile> profiles)
+    {
+        webProfiles_ = std::move(profiles);
+    }
+    [[nodiscard]] std::vector<WebImage>& web()
+    {
+        return web_;
+    }
     // Strip workers for the trace step (plot rows split between them); null: one thread.
     void setWorkers(WorkerPool* pool)
     {
@@ -122,8 +133,11 @@ public:
     }
 
 private:
+    void captureWebs(Histogram const& hist);
     WorkerPool* pool_ = nullptr;
     SimdLevel level_ = SimdLevel::Scalar;
+    std::vector<WebProfile> webProfiles_;
+    std::vector<WebImage> web_;
     std::vector<int> rowSplit_;
     // One trace per worker, each on its own cache lines: the vector's end pointer changes with
     // every group, and two workers on one line would slow each other down (false sharing).
@@ -192,6 +206,11 @@ public:
     }
     // Drops the counts of an analysed frame (a torn read, §2.2).
     void clear();
+    // The web trace (webtrace.hpp): the next trace() or render() captures the counts it draws
+    // for each profile; webTraces() then has them, one per profile in this order (both scopes of
+    // the split layout). `state`: the state text that update showed (no picture then).
+    void setWebCapture(std::vector<WebProfile> const& profiles);
+    [[nodiscard]] std::vector<WebTrace> webTraces(std::string const& state);
     // The measurements of the last render or trace that drew counts (§4.7); `update` is 0 and
     // every value empty before the first.
     [[nodiscard]] Measurements const& measurements() const
@@ -295,6 +314,7 @@ private:
     int regionX_ = 0;
     int regionW_ = 0;
     std::vector<TraceGroup> splitTrace_;
+    std::vector<WebProfile> webProfiles_;
     std::shared_ptr<std::vector<std::uint8_t> const> composite_;
     std::uint64_t compositeVersion_ = 1ull << 63;
     std::uint64_t composedOf_[2] = {0, 0};

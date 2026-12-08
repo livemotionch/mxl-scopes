@@ -7,6 +7,10 @@
 #include <algorithm>
 #include <vector>
 
+#ifdef SCOPES_WITH_ZLIB
+#include <zlib.h>
+#endif
+
 namespace scopes
 {
 namespace
@@ -83,5 +87,31 @@ std::string encodePng(Frame422 const& frame, int scaleDown)
     stbi_write_force_png_filter = 0;
     stbi_write_png_to_func(append, &out, w, h, channels, rgb.data(), w * channels);
     return out;
+}
+
+std::string deflateZlib(std::uint8_t const* data, std::size_t size, int quality)
+{
+#ifdef SCOPES_WITH_ZLIB
+    // zlib at `quality` (1: the fastest), several times quicker than stb's deflate.
+    auto bound = compressBound(static_cast<uLong>(size));
+    std::string out(bound, '\0');
+    if (compress2(reinterpret_cast<Bytef*>(out.data()), &bound, data, static_cast<uLong>(size), std::clamp(quality, 1, 9)) != Z_OK)
+    {
+        return {};
+    }
+    out.resize(bound);
+    return out;
+#else
+    int length = 0;
+    // stb takes a non-const pointer but only reads it.
+    auto* packed = stbi_zlib_compress(const_cast<unsigned char*>(data), static_cast<int>(size), &length, std::max(1, quality));
+    if (packed == nullptr)
+    {
+        return {};
+    }
+    std::string out(reinterpret_cast<char const*>(packed), static_cast<std::size_t>(length));
+    STBIW_FREE(packed);
+    return out;
+#endif
 }
 } // namespace scopes

@@ -4,7 +4,9 @@ project(mxl-scopes VERSION 1.4.0 LANGUAGES CXX)
 # the project version, or the build stops here (the Container workflow checks a v* tag the same).
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/src/version.hpp" SCOPES_VERSION_LINE REGEX "^#define SCOPES_VERSION ")
 string(REGEX REPLACE "^#define SCOPES_VERSION \"([^\"]*)\".*" "\\1" SCOPES_VERSION_CODE "${SCOPES_VERSION_LINE}")
-if(NOT SCOPES_VERSION_CODE STREQUAL PROJECT_VERSION)
+# A Livemotion build (livemotionch/mxl-scopes) adds "-lm.N" to the upstream version.
+string(REGEX REPLACE "-lm\\.[0-9]+$" "" SCOPES_VERSION_BASE "${SCOPES_VERSION_CODE}")
+if(NOT SCOPES_VERSION_BASE STREQUAL PROJECT_VERSION)
     message(FATAL_ERROR "src/version.hpp has SCOPES_VERSION ${SCOPES_VERSION_CODE}, CMakeLists.txt project version ${PROJECT_VERSION}")
 endif()
 
@@ -62,6 +64,7 @@ add_library(scopes-core STATIC
     src/scope/analyse.cpp
     src/scope/render.cpp
     src/scope/engine.cpp
+    src/scope/webtrace.cpp
     src/scope/workers.cpp
     src/scope/measure.cpp
     src/preview/plan.cpp
@@ -76,6 +79,13 @@ add_library(scopes-core STATIC
 )
 target_include_directories(scopes-core PUBLIC src third_party ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(scopes-core PUBLIC Threads::Threads)
+# The web trace's compression (livemotion, src/scope/webtrace.hpp): zlib when there is one, else
+# stb's deflate (several times slower).
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    target_link_libraries(scopes-core PUBLIC ZLIB::ZLIB)
+    target_compile_definitions(scopes-core PRIVATE SCOPES_WITH_ZLIB=1)
+endif()
 target_compile_options(scopes-core PRIVATE ${SCOPES_WARNINGS})
 if(SCOPES_WITH_BLEND2D)
     set(DEJAVU_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/scope/dejavu_sans.hpp)
@@ -133,6 +143,7 @@ if(SCOPES_BUILD_TESTS)
         tests/unit/test_widgets.cpp
         tests/unit/test_api.cpp
         tests/unit/test_http.cpp
+        tests/unit/test_webtrace.cpp
     )
     target_link_libraries(unit-tests PRIVATE scopes-core)
     target_compile_options(unit-tests PRIVATE ${SCOPES_WARNINGS})

@@ -39,7 +39,8 @@ jobs:
             tag="${GITHUB_REF#refs/tags/v}"
             code="$(sed -n 's/^#define SCOPES_VERSION "\(.*\)"/\1/p' src/version.hpp)"
             cmake="$(sed -n 's/^project(mxl-scopes VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)"
-            if [[ "$tag" != "$code" || "$tag" != "$cmake" ]]; then
+            # A Livemotion tag v<upstream>-lm.<N>: the code says the same, CMake the upstream part.
+            if [[ "$tag" != "$code" || "${tag%-lm.*}" != "$cmake" ]]; then
               echo "::error::tag v$tag does not match SCOPES_VERSION $code / CMake $cmake"
               exit 1
             fi
@@ -63,7 +64,7 @@ jobs:
           labels: |
             org.opencontainers.image.title=mxl-scopes
             org.opencontainers.image.description=Video scopes (waveform monitor) for MXL
-            org.opencontainers.image.source=https://github.com/LeeO86/mxl-scopes
+            org.opencontainers.image.source=https://github.com/livemotionch/mxl-scopes
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=MIT
             org.opencontainers.image.version=${{ steps.version.outputs.version }}

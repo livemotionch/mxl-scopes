@@ -1,5 +1,9 @@
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -12,6 +16,7 @@
 #include "preview/plan.hpp"
 #include "scope/measure.hpp"
 #include "scope/settings.hpp"
+#include "scope/webtrace.hpp"
 
 namespace scopes
 {
@@ -121,6 +126,33 @@ public:
     void setSnapshot(std::shared_ptr<Snapshot const> snapshot);
     [[nodiscard]] std::shared_ptr<Snapshot const> snapshot() const;
 
+    // The web trace (livemotion): the renderer captures it for the profiles (kWebProfiles) that
+    // WS /api/v1/traces has subscribers of; the web thread waits for the next ones, encodes and
+    // sends them.
+    void setWebSubscribers(std::size_t profile, int n)
+    {
+        if (profile < webSubscribers_.size())
+        {
+            webSubscribers_[profile].store(n);
+        }
+    }
+    [[nodiscard]] std::vector<WebProfile> webProfiles() const
+    {
+        std::vector<WebProfile> out;
+        for (std::size_t i = 0; i < kWebProfiles.size(); ++i)
+        {
+            if (webSubscribers_[i].load() > 0)
+            {
+                out.push_back(kWebProfiles[i]);
+            }
+        }
+        return out;
+    }
+    // Every trace of one update (the same `update`, one per profile).
+    void setWebTraces(std::uint64_t update, std::vector<std::shared_ptr<WebTrace const>> traces);
+    // The traces of the newest update after `after` (and that update), or none after `timeout`.
+    [[nodiscard]] std::pair<std::uint64_t, std::vector<std::shared_ptr<WebTrace const>>> waitWebTraces(std::uint64_t after, std::chrono::milliseconds timeout) const;
+
     void beatRenderer(std::uint64_t taiNs);
     void beatWriter(std::uint64_t taiNs);
     [[nodiscard]] std::uint64_t rendererBeat() const;
@@ -137,6 +169,10 @@ private:
     OutputView output_;
     RendererView renderer_;
     std::shared_ptr<Snapshot const> snapshot_;
+    std::array<std::atomic<int>, kWebProfiles.size()> webSubscribers_{};
+    std::uint64_t webUpdate_ = 0;
+    std::vector<std::shared_ptr<WebTrace const>> webTraces_;
+    mutable std::condition_variable webCv_;
     Measurements measurements_;
     PreviewStatus preview_;
     std::uint64_t rendererBeat_ = 0;

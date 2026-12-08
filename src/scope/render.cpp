@@ -738,7 +738,9 @@ RenderPlan makeRenderPlan(Layout const& layout, DisplaySettings const& settings,
     for (int k = 0; k < layout.panels; ++k)
     {
         auto const i = static_cast<std::size_t>(k);
-        plan.panels.push_back({layout.panelX[i], i < look.planes.size() ? look.planes[i] : 0, i < look.colours.size() ? static_cast<int>(i) : 0});
+        bool const chroma = i < look.chroma.size() && look.chroma[i];
+        plan.panels.push_back({layout.panelX[i], i < look.planes.size() ? look.planes[i] : 0, i < look.colours.size() ? static_cast<int>(i) : 0,
+            i < look.names.size() ? look.names[i] : std::string{}, chroma, plan.vector ? std::vector<GraticuleLine>{} : chroma ? chromaLines(settings) : lumaLines(settings)});
     }
 
     // The graticule (§4.5): lines in each panel, labels left of it (the left margin for the first

@@ -131,3 +131,64 @@ TEST_CASE("a client that half-closes after its request gets the answer")
     CHECK(received > 256 * 1024);
     server.stop();
 }
+
+TEST_CASE("binary messages go to their channel only, and a busy client skips them")
+{
+    HttpServer server;
+    server.start(0, [](HttpRequest const& request) {
+        HttpResponse response;
+        if (request.path == "/events" || request.path == "/traces")
+        {
+            response.websocket = true;
+            response.channel = request.path == "/traces" ? "traces" : "events";
+        }
+        return response;
+    });
+    int const port = server.port();
+    auto const open = [&](char const* path) {
+        int const fd = connectTo(port);
+        std::string const upgrade = std::string("GET ") + path +
+                                    " HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        ::send(fd, upgrade.data(), upgrade.size(), MSG_NOSIGNAL);
+        return fd;
+    };
+    auto const read = [](int fd) {
+        std::string got;
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            pollfd p{fd, POLLIN, 0};
+            if (::poll(&p, 1, 20) <= 0)
+            {
+                continue;
+            }
+            char buf[4096];
+            auto const n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0)
+            {
+                break;
+            }
+            got.append(buf, buf + n);
+        }
+        return got;
+    };
+    int const events = open("/events");
+    int const traces = open("/traces");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(read(events).find("101") != std::string::npos);
+    CHECK(read(traces).find("101") != std::string::npos);
+    CHECK(server.subscribers("traces") == 1);
+    CHECK(server.subscribers("events") == 1);
+    server.broadcastBinary("LMWTabc", "traces");
+    server.broadcast("{}");
+    auto const t = read(traces);
+    auto const e = read(events);
+    REQUIRE(t.size() == 9);
+    CHECK(static_cast<unsigned char>(t[0]) == 0x82);
+    CHECK(t.substr(2) == "LMWTabc");
+    CHECK(e.size() == 4);
+    CHECK(static_cast<unsigned char>(e[0]) == 0x81);
+    ::close(events);
+    ::close(traces);
+    server.stop();
+}

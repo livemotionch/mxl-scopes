@@ -205,6 +205,24 @@ int main(int argc, char** argv)
         std::signal(SIGPIPE, SIG_IGN);
         scopes::logInfo("ready", {{"web", std::to_string(config.webPort)}, {"nmos", std::to_string(config.nmosPort)}});
 
+        // The web trace (livemotion): each new one compressed and sent to WS /api/v1/traces.
+        std::atomic<bool> webRun{true};
+        std::thread webThread([&] {
+            std::uint64_t sent = 0;
+            while (webRun.load())
+            {
+                auto [update, traces] = state.waitWebTraces(sent, std::chrono::milliseconds(200));
+                sent = update;
+                for (auto const& trace : traces)
+                {
+                    auto const t0 = std::chrono::steady_clock::now();
+                    auto const message = scopes::encodeWebTrace(*trace);
+                    metrics.observe("web_trace_encode_seconds", {}, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                    metrics.inc("web_trace_bytes_total", {{"profile", trace->profile}}, static_cast<double>(message.size()));
+                    http.broadcastBinary(message, "traces:" + trace->profile);
+                }
+            }
+        });
         auto nextEvents = std::chrono::steady_clock::now();
         auto nextRegistry = std::chrono::steady_clock::now();
         while (!gStop.load())
@@ -250,6 +268,10 @@ int main(int argc, char** argv)
                     state.setPreview(std::move(status));
                 }
                 http.broadcast(api.eventsJson());
+                for (std::size_t i = 0; i < scopes::kWebProfiles.size(); ++i)
+                {
+                    state.setWebSubscribers(i, http.subscribers(std::string("traces:") + scopes::kWebProfiles[i].name));
+                }
                 nextEvents = now + std::chrono::milliseconds(200);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -266,6 +288,8 @@ int main(int argc, char** argv)
                 _exit(143);
             }
         });
+        webRun.store(false);
+        webThread.join();
         http.stop();
         if (publisher)
         {

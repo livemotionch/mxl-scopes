@@ -618,6 +618,16 @@ HttpResponse Api::handle(HttpRequest const& request)
         response.websocket = true;
         return response;
     }
+    if (path == "/api/v1/traces" && method == "GET")
+    {
+        // The web trace (livemotion, src/scope/webtrace.hpp): binary messages while it is open, in
+        // the profile of ?profile= (low, high; default high).
+        bool const low = request.query.find("profile=low") != std::string::npos;
+        HttpResponse response;
+        response.websocket = true;
+        response.channel = low ? "traces:low" : "traces:high";
+        return response;
+    }
     if (path == "/api/v1/info" && method == "GET")
     {
         return jsonResponse(200, infoJson());

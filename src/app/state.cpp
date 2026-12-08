@@ -125,6 +125,27 @@ std::shared_ptr<Snapshot const> AppState::snapshot() const
     return snapshot_;
 }
 
+void AppState::setWebTraces(std::uint64_t update, std::vector<std::shared_ptr<WebTrace const>> traces)
+{
+    {
+        std::lock_guard lock{mutex_};
+        webUpdate_ = update;
+        webTraces_.swap(traces);
+    }
+    webCv_.notify_all();
+}
+
+std::pair<std::uint64_t, std::vector<std::shared_ptr<WebTrace const>>> AppState::waitWebTraces(std::uint64_t after, std::chrono::milliseconds timeout) const
+{
+    std::unique_lock lock{mutex_};
+    webCv_.wait_for(lock, timeout, [&] { return webUpdate_ > after; });
+    if (webUpdate_ <= after)
+    {
+        return {after, {}};
+    }
+    return {webUpdate_, webTraces_};
+}
+
 void AppState::beatRenderer(std::uint64_t taiNs)
 {
     std::lock_guard lock{mutex_};

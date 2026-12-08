@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0-lm.1 (2026-12-08, Livemotion build)
+
+### Added
+
+- **Web trace**: `WS /api/v1/traces?profile=low|high` sends the trace of each update as values (8-bit layers of the display cells, zlib) with a JSON header that has what a browser needs to draw the graticule itself (README "Web trace"), for an operator UI that draws the scope without its video. Captured only while a client listens; at most 25 a second; a slow client skips messages instead of being dropped. Every mode, the split layout and the picture colour.
+- zlib (`zlib1g-dev` in the build image) for its compression; stb's deflate without it.
+
 ## 1.4.0 (2026-12-02)
 
 Fixes and features from test users comparing the scope with a reference waveform monitor on 8-bit content in 10-bit SDI/ST 2110 (luma codes on multiples of 4).

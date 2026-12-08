@@ -85,10 +85,10 @@ void setNonBlocking(int fd)
     ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-std::string websocketFrame(std::string const& text)
+std::string websocketFrame(std::string const& text, bool binary = false)
 {
     std::string frame;
-    frame.push_back(static_cast<char>(0x81));
+    frame.push_back(static_cast<char>(binary ? 0x82 : 0x81));
     if (text.size() < 126)
     {
         frame.push_back(static_cast<char>(text.size()));
@@ -140,6 +140,7 @@ struct HttpServer::Impl
     {
         int fd = -1;
         bool websocket = false;
+        std::string channel;
         bool closeAfterWrite = false;
         bool peerClosed = false;
         std::chrono::steady_clock::time_point lastActivity = std::chrono::steady_clock::now();
@@ -265,6 +266,7 @@ struct HttpServer::Impl
             conn.out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
                         base64Encode(digest.data(), digest.size()) + "\r\n\r\n";
             conn.websocket = true;
+            conn.channel = response.channel;
             return;
         }
         conn.out += httpMessage(response);
@@ -512,7 +514,7 @@ void HttpServer::broadcast(std::string const& text)
         std::lock_guard lock{impl_->connMu};
         for (auto& conn : impl_->conns)
         {
-            if (!conn.websocket || conn.dead)
+            if (!conn.websocket || conn.dead || conn.channel != "events")
             {
                 continue;
             }
@@ -526,5 +528,38 @@ void HttpServer::broadcast(std::string const& text)
         }
     }
     impl_->wake();
+}
+
+void HttpServer::broadcastBinary(std::string const& data, std::string const& channel)
+{
+    auto const frame = websocketFrame(data, true);
+    bool queued = false;
+    {
+        std::lock_guard lock{impl_->connMu};
+        for (auto& conn : impl_->conns)
+        {
+            if (!conn.websocket || conn.dead || conn.channel != channel || !conn.out.empty())
+            {
+                continue;
+            }
+            conn.out += frame;
+            queued = true;
+        }
+    }
+    if (queued)
+    {
+        impl_->wake();
+    }
+}
+
+int HttpServer::subscribers(std::string const& channel) const
+{
+    std::lock_guard lock{impl_->connMu};
+    int n = 0;
+    for (auto const& conn : impl_->conns)
+    {
+        n += conn.websocket && !conn.dead && conn.channel == channel ? 1 : 0;
+    }
+    return n;
 }
 } // namespace scopes

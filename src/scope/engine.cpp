@@ -34,6 +34,15 @@ bool ScopePainter::configure(PaintParams const& params)
     return true;
 }
 
+void ScopePainter::captureWebs(Histogram const& hist)
+{
+    web_.resize(webProfiles_.size());
+    for (std::size_t i = 0; i < webProfiles_.size(); ++i)
+    {
+        captureWeb(render_, hist, &display_, params_.settings.mode, web_[i], webProfiles_[i]);
+    }
+}
+
 bool ScopePainter::trace(Histogram& hist, std::string const& caption, std::string const& state, std::vector<TraceGroup>& out, int grains, BinTotals* totals,
     double elapsedMs)
 {
@@ -56,6 +65,7 @@ bool ScopePainter::trace(Histogram& hist, std::string const& caption, std::strin
         stillValid_ = true;
         ++stillVersion_;
     }
+    web_.clear();
     if (!state.empty() || !params_.hasInput)
     {
         out.clear();
@@ -101,6 +111,7 @@ bool ScopePainter::trace(Histogram& hist, std::string const& caption, std::strin
     if (pool_ == nullptr || pool_->threads() == 1)
     {
         prepareDisplay(render_, hist, display_, 0, render_.columns, decay, level_);
+        captureWebs(hist);
         collectTrace(render_, hist, out, 0, -1, totals, &display_);
         return true;
     }
@@ -110,6 +121,7 @@ bool ScopePainter::trace(Histogram& hist, std::string const& caption, std::strin
         auto const i = static_cast<std::size_t>(k);
         prepareDisplay(render_, hist, display_, columnSplit_[i], columnSplit_[i + 1], decay, level_);
     });
+    captureWebs(hist);
     pool_->run([&](int k) {
         auto const i = static_cast<std::size_t>(k);
         collectTrace(render_, hist, parts_[i].groups, rowSplit_[i], rowSplit_[i + 1], totals, &display_);
@@ -454,5 +466,52 @@ void ScopeEngine::trace(std::string const& caption, std::string const& state, st
         out.insert(out.end(), splitTrace_.begin(), splitTrace_.end());
         compose();
     }
+}
+
+void ScopeEngine::setWebCapture(std::vector<WebProfile> const& profiles)
+{
+    webProfiles_ = profiles;
+    painter_.setWebCapture(profiles);
+    if (split_)
+    {
+        split_->setWebCapture(profiles);
+    }
+}
+
+std::vector<WebTrace> ScopeEngine::webTraces(std::string const& state)
+{
+    std::vector<WebTrace> traces;
+    auto& own = painter_.web();
+    for (std::size_t i = 0; i < webProfiles_.size(); ++i)
+    {
+        WebTrace trace;
+        trace.profile = webProfiles_[i].name;
+        trace.state = state;
+        trace.layout = requested_.layout;
+        trace.splitRatio = requested_.splitRatio;
+        trace.units = requested_.graticuleUnits;
+        trace.limitedRange = requested_.limitedRange;
+        trace.graticuleLevel = requested_.graticuleLevel;
+        trace.graticuleWidth = requested_.graticuleWidth;
+        trace.traceColor = requested_.traceColor;
+        if (state.empty() && i < own.size())
+        {
+            if (own[i].valid)
+            {
+                trace.scopes.push_back(std::move(own[i]));
+            }
+            if (split_ && i < split_->painter_.web().size() && split_->painter_.web()[i].valid)
+            {
+                trace.scopes.push_back(std::move(split_->painter_.web()[i]));
+            }
+        }
+        traces.push_back(std::move(trace));
+    }
+    own.clear();
+    if (split_)
+    {
+        split_->painter_.web().clear();
+    }
+    return traces;
 }
 } // namespace scopes

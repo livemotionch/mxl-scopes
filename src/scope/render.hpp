@@ -96,6 +96,11 @@ struct PanelPlan
     int x = 0;      // first output column
     int plane = 0;  // histogram plane (single-plane panels)
     int colour = 0; // index into RenderPlan::colours
+    // The web trace (src/scope/webtrace.hpp): the panel's name under it (parades), whether it
+    // has the chroma graticule, and its graticule lines (codes, labels, styles; whatever the level).
+    std::string name;
+    bool chroma = false;
+    std::vector<GraticuleLine> lines;
 };
 
 // Built once per settings, input format and raster change (§2.3).
