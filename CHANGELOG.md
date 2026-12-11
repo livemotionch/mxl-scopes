@@ -1,6 +1,12 @@
 # Changelog
 
-## 1.4.0-lm.2 (unreleased, Livemotion build)
+## 1.4.0-lm.3 (unreleased, Livemotion build)
+
+### Changed
+
+- **Standby by presence** ([mxl-handover](https://github.com/livemotionch/mxl-handover) v0.3.0, `third_party/mxl_handover/`): every scope takes a shared lock on `.mxl-handover.lock` in `SCOPES_STATE_DIR` (the instance's volume) first thing and holds it for its whole run (`Handover::start`). A scope started with `LM_HANDOVER=standby` is a standby while another process holds it, or (1.4.0-lm.2, without the lock) writes any flow of the output domain. So a standby started before the running scope writes any output flow (nothing routed yet, just started) is still a standby, instead of starting active, registering the same NMOS node and, stopped by the orchestrator, removing the running scope's output domain (seen with a multiviewer on the dev VM). The scope's own check of the output domain (`heldOutputFlow`) is the header's `any_writer` now.
+
+## 1.4.0-lm.2 (2026-12-11, Livemotion build)
 
 ### Added
 

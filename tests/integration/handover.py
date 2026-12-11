@@ -15,12 +15,17 @@ none may be missing or invalid. Then B hands over to C the same way, and so on, 
   two processes, nor two cycles of one, draw bit-identical pictures);
 - an aborted handover: the running scope writes on, no grain missing.
 
+Before that, the start-up check (mxl-handover v0.3.0 Handover::start): a standby with nobody
+running starts active; next to a process that only holds the presence lock in the state
+directory, or next to a scope that writes no output flow yet (nothing routed, just started), it
+is a standby, and stopping it leaves the running scope's output domain alone.
+
     python3 tests/integration/handover.py BUILD_DIR [WORK_DIR]
 
 BUILD_DIR has mxl-scopes, mxl-scopes-writer and mxl-scopes-grab; LD_LIBRARY_PATH finds libmxl.
 Exit status 0 when every check passes.
 """
-import json, os, shutil, signal, socket, subprocess, sys, time, urllib.request
+import fcntl, json, os, shutil, signal, socket, subprocess, sys, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = sys.argv[1] if len(sys.argv) > 1 else "build"
@@ -78,7 +83,7 @@ def wait(what, f, timeout=20):
 
 
 class Scope:
-    def __init__(self, name, ports, env, extra=None):
+    def __init__(self, name, ports, env, extra=None, started=None):
         self.name, (self.web, self.nmos) = name, ports
         e = dict(env)
         e.update({"WEB_PORT": str(self.web), "NMOS_PORT": str(self.nmos)})
@@ -86,6 +91,8 @@ class Scope:
         self.log = f"{ROOT}/{name}.log"
         self.p = subprocess.Popen([f"{BUILD}/mxl-scopes"], env=e, stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
         procs.append(self.p)
+        if started:
+            started(self.p)
         wait(f"scope {name}", lambda: call("GET", self.api("/handover"))[0] == 200)
 
     def api(self, path):
@@ -121,6 +128,50 @@ def rows_of(p):
     out, _ = p.communicate(timeout=60)
     procs.remove(p)
     return [line.split() for line in out.splitlines() if line.strip()]
+
+
+def written_flows(domain):
+    """The flows of `domain` some process writes (holds libmxl's writer lock on the data file)."""
+    held = []
+    for name in os.listdir(domain) if os.path.isdir(domain) else []:
+        if not name.endswith(".mxl-flow"):
+            continue
+        try:
+            fd = os.open(f"{domain}/{name}/data", os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            held.append(name[:-len(".mxl-flow")])
+        finally:
+            os.close(fd)
+    return held
+
+
+def holds_presence(pid, path):
+    """Process `pid` holds a shared flock on `path` (the "lock:" lines of /proc/PID/fdinfo)."""
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
+    for fd in fds:
+        try:
+            if os.readlink(f"/proc/{pid}/fd/{fd}") != path:
+                continue
+            with open(f"/proc/{pid}/fdinfo/{fd}") as f:
+                if any(line.startswith("lock:") and "FLOCK" in line and "READ" in line for line in f):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def fresh_state():
+    """An empty state directory and output domain (a new instance)."""
+    shutil.rmtree(f"{ROOT}/config", ignore_errors=True)
+    shutil.rmtree(f"{ROOT}/scopes", ignore_errors=True)
+    os.makedirs(f"{ROOT}/config")
 
 
 def route(scope):
@@ -202,8 +253,56 @@ def main():
     lonely = Scope("lonely", PORTS[1], env, standby)
     check("a standby without another writer starts active", lonely.handover()["phase"] in ("active", "activating"))
     lonely.stop()
-    shutil.rmtree(f"{ROOT}/config")
-    os.makedirs(f"{ROOT}/config")
+    fresh_state()
+
+    # A standby next to a process that only holds the presence lock (writes no flow at all).
+    lock = os.open(f"{ROOT}/config/.mxl-handover.lock", os.O_RDWR | os.O_CREAT, 0o664)
+    fcntl.flock(lock, fcntl.LOCK_SH)
+    held = Scope("presence", PORTS[1], env, standby)
+    check("a standby next to a process holding the presence lock is a standby", held.handover()["phase"] == "standby", held.handover())
+    check("  (that process writes no flow)", written_flows(f"{ROOT}/scopes") == [])
+    held.stop()
+    os.close(lock)
+    fresh_state()
+
+    # A standby started before the running scope writes any output flow (as one just started,
+    # nothing routed): the running scope is held (SIGSTOP) as soon as it holds its presence
+    # lock, before its writer opens the output flow. The standby is still a standby, and stopping
+    # it (the orchestrator's undo) leaves the running scope's output domain alone.
+    def hold_when_present(p):
+        end = time.time() + 20
+        while time.time() < end and not holds_presence(p.pid, f"{ROOT}/config/.mxl-handover.lock"):
+            time.sleep(0.0005)
+        p.send_signal(signal.SIGSTOP)
+        paused["waited"] = round(20 - (end - time.time()), 3)
+
+    paused = {}
+
+    def started_early(p):
+        hold_when_present(p)
+        paused["flows"] = written_flows(f"{ROOT}/scopes")
+        paused["late"] = Scope("late", PORTS[1], env, standby)
+        p.send_signal(signal.SIGCONT)
+    early = Scope("early", PORTS[0], env, started=started_early)
+    late = paused["late"]
+    check("  (the running scope held its presence lock and wrote no output flow when the standby started)",
+          holds_presence(early.p.pid, f"{ROOT}/config/.mxl-handover.lock") and paused["flows"] == [],
+          f"flows {paused['flows']}, held after {paused['waited']} s")
+    st = late.handover()
+    check("a standby started before the running scope writes any output flow is a standby", st["phase"] == "standby" and not st["registered"], st)
+    try:
+        call("GET", late.node("/node/v1.3/self"))
+        check("  it has no NMOS node", False)
+    except Exception:
+        check("  it has no NMOS node", True)
+    flows = wait("the running scope's output flow", lambda: written_flows(f"{ROOT}/scopes"), 10)
+    late.stop()
+    time.sleep(1.5)
+    check("stopping that standby leaves the running scope's output domain",
+          os.path.exists(f"{ROOT}/scopes/domain_def.json") and written_flows(f"{ROOT}/scopes") == flows, written_flows(f"{ROOT}/scopes"))
+    check("  and the running scope active", early.handover()["phase"] == "active", early.handover())
+    early.stop()
+    fresh_state()
 
     src = writer(["--pattern", "bars75"])
     a = Scope("a", PORTS[0], env)

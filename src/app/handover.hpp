@@ -43,11 +43,6 @@ struct HandoverSnapshot
 // nullopt and `error` set when the text is no snapshot.
 [[nodiscard]] std::optional<HandoverSnapshot> decodeSnapshot(std::string const& text, std::string& error);
 
-// The id of an output flow in `domainDir` another process writes (holds its writer lock), or
-// empty: nobody. A standby takes over the flow whose rate follows the input, so it does not know
-// the id at start; the output domain is the scope's own.
-[[nodiscard]] std::string heldOutputFlow(std::string const& domainDir);
-
 // The scope as an mxl-handover function. The hooks are main.cpp's (the media threads, NMOS).
 class ScopesFunction final : public mxl_handover::Function
 {

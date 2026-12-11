@@ -102,6 +102,23 @@ int main(int argc, char** argv)
         config = store.effectiveConfig();
         scopes::setLogLevel(scopes::parseLogLevel(config.logLevel));
         scopes::setLogFormatJson(config.logFormat != "text");
+        // Updates without interruption (src/app/handover.hpp), first thing once the configuration
+        // is known (before any flow is opened): this process's presence, a shared lock in the
+        // state directory (the instance's volume), held for the whole run. A standby only while
+        // another process of this instance runs: it holds the presence lock, or (a version
+        // without it) writes any flow of the output domain.
+        mxl_handover::logger() = [](bool warning, std::string const& message) {
+            if (warning)
+            {
+                scopes::logWarn("handover", {{"message", message}});
+            }
+            else
+            {
+                scopes::logInfo("handover", {{"message", message}});
+            }
+        };
+        mxl_handover::Presence presence;
+        mxl_handover::Handover handover{mxl_handover::Handover::start(config.stateDir, config.outputDomainDir, presence)};
         if (config.nmosEnable && !kNmosCompiled)
         {
             scopes::logError("config", {{"error", "NMOS_ENABLE=true but this binary was built without nmos-cpp"}});
@@ -127,22 +144,6 @@ int main(int argc, char** argv)
         }
         metrics.inc("updates_total", {{"mode", config.display.mode}}, 0);
 
-        // Updates without interruption (src/app/handover.hpp): a standby only while another
-        // process writes a flow of the output domain it takes over.
-        mxl_handover::logger() = [](bool warning, std::string const& message) {
-            if (warning)
-            {
-                scopes::logWarn("handover", {{"message", message}});
-            }
-            else
-            {
-                scopes::logInfo("handover", {{"message", message}});
-            }
-        };
-        auto const heldFlow = scopes::heldOutputFlow(config.outputDomainDir);
-        bool const standbyAsked = env.count(mxl_handover::env) != 0 && env.at(mxl_handover::env) == "standby";
-        mxl_handover::Handover handover{
-            mxl_handover::Handover::decide(standbyAsked, !heldFlow.empty(), heldFlow.empty() ? "of " + config.outputDomainDir : heldFlow)};
         bool const standby = handover.is_standby();
         // Taken by an IS-05 activation and by the freeze: no route gets between the snapshot and it.
         std::mutex controlMu;

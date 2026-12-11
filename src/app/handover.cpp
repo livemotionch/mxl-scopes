@@ -5,8 +5,6 @@
 #include "util/uuid.hpp"
 #include "version.hpp"
 
-#include <filesystem>
-
 namespace scopes
 {
 namespace
@@ -144,31 +142,6 @@ std::optional<HandoverSnapshot> decodeSnapshot(std::string const& body, std::str
         }
     }
     return out;
-}
-
-std::string heldOutputFlow(std::string const& domainDir)
-{
-    std::error_code ec;
-    std::filesystem::directory_iterator it(domainDir, ec);
-    if (ec)
-    {
-        return {};
-    }
-    for (auto const& entry : it)
-    {
-        auto const name = entry.path().filename().string();
-        auto const suffix = std::string(".mxl-flow");
-        if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
-        {
-            continue;
-        }
-        auto const id = name.substr(0, name.size() - suffix.size());
-        if (mxl_handover::other_writer(domainDir, id))
-        {
-            return id;
-        }
-    }
-    return {};
 }
 
 ScopesFunction::ScopesFunction(ConfigStore& store, AppState& state, std::mutex& controlMu, Hooks hooks)

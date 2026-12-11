@@ -4,6 +4,7 @@
 #include "config/store.hpp"
 #include "util/jsonutil.hpp"
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <fcntl.h>
@@ -243,25 +244,73 @@ TEST_CASE("handover: a standby that would write another flow refuses the state")
     std::filesystem::remove_all(dir);
 }
 
-TEST_CASE("handover: the output flow another process writes")
+// What a scope starts as (main.cpp): Handover::start with its state directory and output domain.
+TEST_CASE("handover: start by the presence lock in the state directory or a written output flow")
 {
     auto const dir = tempDir();
-    CHECK(heldOutputFlow(dir).empty());
-    CHECK(heldOutputFlow(dir + "/missing").empty());
-    auto const id = std::string("5b0bd0c4-6a3c-4a0c-9a8a-1f1b9b1b0aff");
-    std::filesystem::create_directories(dir + "/" + id + ".mxl-flow");
-    std::filesystem::create_directories(dir + "/other.mxl-flow");
+    auto const state = dir + "/config";
+    auto const domain = dir + "/domain";
+    std::filesystem::create_directories(domain);
+    auto const startAs = [&](char const* asked, mxl_handover::Presence& presence) {
+        if (asked != nullptr)
+        {
+            ::setenv(mxl_handover::env, asked, 1);
+        }
+        else
+        {
+            ::unsetenv(mxl_handover::env);
+        }
+        auto const start = mxl_handover::Handover::start(state, domain, presence);
+        ::unsetenv(mxl_handover::env);
+        return start;
+    };
+
+    // Alone (after a reboot, or the old one gone): active, also when standby was asked.
     {
-        std::ofstream(dir + "/" + id + ".mxl-flow/data") << "x";
-        std::ofstream(dir + "/other.mxl-flow/data") << "x";
+        mxl_handover::Presence running;
+        CHECK(startAs(nullptr, running) == mxl_handover::Start::active);
+        CHECK(running.held());
+        CHECK(std::filesystem::exists(state + "/" + mxl_handover::presence_file));
+        // A running scope that writes no output flow yet (nothing routed, the writer not
+        // started): the next one, started with LM_HANDOVER=standby, is a standby.
+        mxl_handover::Presence next;
+        CHECK(startAs("standby", next) == mxl_handover::Start::standby);
+        CHECK(next.held());
+        // Without LM_HANDOVER=standby: active (the orchestrator asks for a standby).
+        mxl_handover::Presence plain;
+        CHECK(startAs(nullptr, plain) == mxl_handover::Start::active);
     }
-    CHECK(heldOutputFlow(dir).empty());
+    // Both gone: their locks with them.
+    {
+        mxl_handover::Presence alone;
+        CHECK(startAs("standby", alone) == mxl_handover::Start::active);
+    }
+
+    // A running version without the presence lock (1.4.0-lm.2): a standby while it writes any
+    // flow of the output domain, whatever its id.
+    auto const id = std::string("5b0bd0c4-6a3c-4a0c-9a8a-1f1b9b1b0aff");
+    std::filesystem::create_directories(domain + "/" + id + ".mxl-flow");
+    std::filesystem::create_directories(domain + "/other.mxl-flow");
+    {
+        std::ofstream(domain + "/" + id + ".mxl-flow/data") << "x";
+        std::ofstream(domain + "/other.mxl-flow/data") << "x";
+    }
+    CHECK_FALSE(mxl_handover::any_writer(domain));
+    CHECK_FALSE(mxl_handover::any_writer(domain + "/missing"));
     // A writer holds a shared lock on the flow's data file (libmxl).
-    int const fd = ::open((dir + "/" + id + ".mxl-flow/data").c_str(), O_RDONLY);
+    int const fd = ::open((domain + "/" + id + ".mxl-flow/data").c_str(), O_RDONLY);
     REQUIRE(fd >= 0);
     REQUIRE(::flock(fd, LOCK_SH) == 0);
-    CHECK(heldOutputFlow(dir) == id);
+    CHECK(mxl_handover::any_writer(domain));
+    {
+        mxl_handover::Presence next;
+        CHECK(startAs("standby", next) == mxl_handover::Start::standby);
+    }
     ::close(fd);
-    CHECK(heldOutputFlow(dir).empty());
+    CHECK_FALSE(mxl_handover::any_writer(domain));
+    {
+        mxl_handover::Presence next;
+        CHECK(startAs("standby", next) == mxl_handover::Start::active);
+    }
     std::filesystem::remove_all(dir);
 }
