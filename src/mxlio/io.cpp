@@ -8,6 +8,8 @@
 #include "util/jsonutil.hpp"
 #include "util/logging.hpp"
 
+#include <mxl_handover/mxl_handover.hpp>
+
 #include <mxl/flow.h>
 #include <mxl/mxl.h>
 #include <mxl/time.h>
@@ -215,6 +217,23 @@ struct MediaIo::Impl
     std::thread writer;
     std::mutex flowMu;
     std::function<void(OutputFlow const&)> onFlow;
+    // Updates without interruption (null: always writes). A standby takes over the flow of the
+    // running scope: its id and rate from the snapshot (takeOutput).
+    mxl_handover::Handover* handover = nullptr;
+    std::string takenFlow;
+    std::optional<Rate> takenRate;
+    // The writer's grain and rate, its flow (for the handover's status and snapshot).
+    std::atomic<std::uint64_t> atIndex{0};
+    std::atomic<int> rateNum{50};
+    std::atomic<int> rateDen{1};
+    std::string writtenFlow;
+
+    // A standby waits for the state of the running scope (Handover::is_loaded) before it reads
+    // its input or opens its output: what it would read or open before is that state's guess.
+    [[nodiscard]] bool waitsForState() const
+    {
+        return handover != nullptr && handover->is_standby() && !handover->is_loaded();
+    }
 
     Impl(Config cfg, AppState& stateIn, Metrics& metricsIn, SimdLevel levelIn)
         : config(std::move(cfg))
@@ -482,6 +501,12 @@ struct MediaIo::Impl
 
         while (run.load())
         {
+            if (waitsForState())
+            {
+                state.beatRenderer(mxlGetTime());
+                wait(20);
+                continue;
+            }
             auto const settingsPtr = state.settings();
             auto const& settings = *settingsPtr;
             // The output raster and key (live, §7): the engine draws for the flow the writer opens.
@@ -951,6 +976,11 @@ struct MediaIo::Impl
             return;
         }
         mxlGarbageCollectFlows(instance);
+        while (run.load() && waitsForState())
+        {
+            state.beatWriter(mxlGetTime());
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
         for (int i = 0; i < 200 && !firstFrame.load() && run.load(); ++i)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -994,6 +1024,15 @@ struct MediaIo::Impl
         // The output flow settings this flow was opened with; a change opens a new flow (§7).
         OutputSettings output = state.outputSettings();
         Rate rate = output.rate.value_or(Rate{50, 1});
+        {
+            // A standby: the running scope's rate (it follows the input, which this one may not
+            // have read yet).
+            std::lock_guard lock{flowMu};
+            if (takenRate && handover != nullptr && handover->is_standby())
+            {
+                rate = *takenRate;
+            }
+        }
         rate = desiredRate(rate, output.rate);
         OutputView view;
         view.domainId = domainId;
@@ -1014,6 +1053,9 @@ struct MediaIo::Impl
         std::string flowFile;
         std::pair<std::uint64_t, std::uint64_t> flowIdentity{0, 0};
         auto nextFlowCheck = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        // A standby: since when it draws (takes the renderer's pictures) into the flow it takes
+        // over; ready once warm (readyWhen).
+        std::optional<std::chrono::steady_clock::time_point> warmSince;
         auto open = [&] {
             view.width = output.width;
             view.height = output.height;
@@ -1047,6 +1089,13 @@ struct MediaIo::Impl
             view.rateDen = rate.den;
             view.writing = writer != nullptr;
             state.setOutput(view);
+            rateNum.store(rate.num);
+            rateDen.store(rate.den);
+            {
+                std::lock_guard lock{flowMu};
+                writtenFlow = flowId;
+            }
+            warmSince.reset();
             logInfo("output_flow", {{"flow", flowId}, {"format", token}});
             std::function<void(OutputFlow const&)> callback;
             {
@@ -1131,7 +1180,54 @@ struct MediaIo::Impl
             {
                 mxlSleepUntil(when);
             }
-            if (writer != nullptr)
+            atIndex.store(index);
+            // The newest picture of the renderer, also for a grain this process does not write
+            // (a standby stays warm: it has the picture the running one writes).
+            auto const takeJob = [&] {
+                if (auto* job = jobs.take(); job != nullptr)
+                {
+                    bool const same = job->trace.size() == current.size() &&
+                                      (current.empty() || std::memcmp(job->trace.data(), current.data(), current.size() * sizeof(TraceGroup)) == 0);
+                    if (!same)
+                    {
+                        current.swap(job->trace);
+                        ++generation;
+                    }
+                    still = job->still;
+                    stillVersion = job->stillVersion;
+                    view.mode = job->mode;
+                }
+            };
+            if (writer != nullptr && handover != nullptr && !handover->writes(index))
+            {
+                // Another process writes this grain (a standby, or one that handed over): nothing
+                // is written, and what this process knows of the slot is void (the other one
+                // wrote it). The pictures are taken all the same.
+                takeJob();
+                if (grainCount > 0)
+                {
+                    slots[index % grainCount] = SlotRecord{};
+                }
+                previous = nullptr;
+                if (handover->is_standby())
+                {
+                    std::string expected;
+                    {
+                        std::lock_guard lock{flowMu};
+                        expected = takenFlow;
+                    }
+                    auto const now = std::chrono::steady_clock::now();
+                    if (still != nullptr && !warmSince)
+                    {
+                        warmSince = now;
+                    }
+                    // Warm: the afterglow of what it draws has converged to the running one's
+                    // (three half-lives, at least 300 ms of pictures).
+                    auto const warm = std::chrono::milliseconds(std::max(300, 3 * state.settings()->afterglowMs));
+                    handover->set_ready(handover->is_loaded() && (expected.empty() || expected == view.flowId) && warmSince && now - *warmSince >= warm);
+                }
+            }
+            else if (writer != nullptr)
             {
                 mxlGrainInfo grain{};
                 std::uint8_t* payload = nullptr;
@@ -1139,19 +1235,7 @@ struct MediaIo::Impl
                 auto const pictureBytes = fillBytes + (output.key ? alphaRowBytes(output.width) * static_cast<std::size_t>(output.height) : 0);
                 if (mxlFlowWriterOpenGrain(writer, index, &grain, &payload) == MXL_STATUS_OK && payload != nullptr && grain.grainSize >= pictureBytes)
                 {
-                    if (auto* job = jobs.take(); job != nullptr)
-                    {
-                        bool const same = job->trace.size() == current.size() &&
-                                          (current.empty() || std::memcmp(job->trace.data(), current.data(), current.size() * sizeof(TraceGroup)) == 0);
-                        if (!same)
-                        {
-                            current.swap(job->trace);
-                            ++generation;
-                        }
-                        still = job->still;
-                        stillVersion = job->stillVersion;
-                        view.mode = job->mode;
-                    }
+                    takeJob();
                     if (still != nullptr && still->size() == pictureBytes)
                     {
                         SlotRecord fresh;
@@ -1224,6 +1308,10 @@ struct MediaIo::Impl
                     grain.validSlices = grain.totalSlices;
                     grain.flags = 0;
                     mxlFlowWriterCommitGrain(writer, &grain);
+                    if (handover != nullptr)
+                    {
+                        handover->wrote(index);
+                    }
                     // The snapshot for GET /api/v1/snapshot.png and the preview (§2.5): at the preview
                     // rate while it runs, else twice a second; copied only when the picture changed,
                     // after the commit (the grain is out on time first), into one of three buffers
@@ -1382,6 +1470,48 @@ void MediaIo::removeOwnDomain()
 std::string MediaIo::domainId() const
 {
     return impl_->domainId;
+}
+
+void MediaIo::setHandover(mxl_handover::Handover* handover)
+{
+    impl_->handover = handover;
+}
+
+std::uint64_t MediaIo::grainIndex() const
+{
+    if (auto const index = impl_->atIndex.load(); index != 0)
+    {
+        return index;
+    }
+    auto const rate = grainRate();
+    mxlRational const r{rate.num, rate.den};
+    return mxlGetCurrentIndex(&r);
+}
+
+Rate MediaIo::grainRate() const
+{
+    return Rate{impl_->rateNum.load(), impl_->rateDen.load()};
+}
+
+std::pair<std::string, Rate> MediaIo::outputFlow() const
+{
+    std::lock_guard lock{impl_->flowMu};
+    return {impl_->writtenFlow, grainRate()};
+}
+
+std::string MediaIo::takeOutput(std::string const& flowId, Rate rate, OutputSettings const& output)
+{
+    auto const written = output.rate.value_or(rate);
+    auto const token = std::to_string(output.width) + "x" + std::to_string(output.height) + "p" + rateToken(written) + (output.key ? "a" : "");
+    auto const mine = impl_->ids.flow(token);
+    if (!flowId.empty() && mine != flowId)
+    {
+        return "this version would write flow " + mine + " (" + token + "), the running one writes " + flowId + ": another output format";
+    }
+    std::lock_guard lock{impl_->flowMu};
+    impl_->takenFlow = mine;
+    impl_->takenRate = written;
+    return {};
 }
 
 void MediaIo::setFlowCallback(std::function<void(OutputFlow const&)> callback)

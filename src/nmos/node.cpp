@@ -67,6 +67,7 @@ struct NmosNode::Impl
     };
     std::vector<SubUpdate> subscriptions;
     std::optional<std::pair<OutputFlow, std::string>> flow;
+    std::function<std::string()> refuses;
 #if defined(SCOPES_WITH_NMOS)
     std::thread thread;
     nmos::node_model* model = nullptr;
@@ -135,6 +136,11 @@ void NmosNode::restoreRoute(Route const& route)
 #endif
     std::lock_guard lock{impl_->pendingMu};
     impl_->subscriptions.push_back(Impl::SubUpdate{route.senderId, route.enable && !route.senderId.empty()});
+}
+
+void NmosNode::setControlGuard(std::function<std::string()> refuses)
+{
+    impl_->refuses = std::move(refuses);
 }
 
 #if !defined(SCOPES_WITH_NMOS)
@@ -348,6 +354,17 @@ void NmosNode::start()
                         auto& leg = params.at(0);
                         nmos::details::resolve_auto(leg, U("mxl_domain_id"), [] { return web::json::value::string(U("00000000-0000-0000-0000-000000000000")); });
                         nmos::details::resolve_auto(leg, U("mxl_flow_id"), [] { return web::json::value::null(); });
+                    })
+                    .on_validate_connection_resource_patch([this](nmos::resource const&, nmos::resource const&, web::json::value const&, slog::base_gate&) {
+                        // Updates without interruption: no change while the scope hands over.
+                        if (impl_->refuses)
+                        {
+                            if (auto const why = impl_->refuses(); !why.empty())
+                            {
+                                auto const message = us("refused: " + why);
+                                throw web::json::json_exception(message.c_str());
+                            }
+                        }
                     })
                     .on_set_transportfile([](nmos::resource const&, nmos::resource const&, web::json::value& transportFile) { transportFile = web::json::value::null(); })
                     .on_connection_activated([this](nmos::resource const&, nmos::resource const& connection) {

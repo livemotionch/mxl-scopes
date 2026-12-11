@@ -53,6 +53,20 @@ public:
     // PATCH /api/v1/scope: live keys only. Keys the environment sets apply until the restart.
     std::variant<UpdateResult, std::string> applyLive(std::map<std::string, std::string> const& changes);
 
+    // The handover (src/app/handover.hpp): the layers a running process hands to the one that
+    // takes over from it. `liveEnv` holds the environment's value of each live key.
+    struct Layers
+    {
+        std::map<std::string, std::string> file;
+        std::map<std::string, std::string> live;
+        std::map<std::string, std::string> liveEnv;
+    };
+    [[nodiscard]] Layers layers() const;
+    // Takes over another process's layers without writing the file (it is that process's until
+    // the switch, and holds the same). A live value is kept only where this environment sets the
+    // key to the value the other one had: a changed environment wins. `dropped` lists the others.
+    std::variant<UpdateResult, std::string> adopt(Layers const& layers, std::vector<std::string>* dropped = nullptr);
+
 private:
     [[nodiscard]] std::map<std::string, std::string> envLayer() const;
     std::variant<UpdateResult, std::string> commit(std::map<std::string, std::string> const& nextFile, std::map<std::string, std::string> const& nextLive,

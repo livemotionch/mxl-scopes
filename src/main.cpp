@@ -1,3 +1,4 @@
+#include "app/handover.hpp"
 #include "app/state.hpp"
 #include "config/store.hpp"
 #include "mxlio/io.hpp"
@@ -24,6 +25,7 @@
 #include <memory>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 
@@ -125,6 +127,26 @@ int main(int argc, char** argv)
         }
         metrics.inc("updates_total", {{"mode", config.display.mode}}, 0);
 
+        // Updates without interruption (src/app/handover.hpp): a standby only while another
+        // process writes a flow of the output domain it takes over.
+        mxl_handover::logger() = [](bool warning, std::string const& message) {
+            if (warning)
+            {
+                scopes::logWarn("handover", {{"message", message}});
+            }
+            else
+            {
+                scopes::logInfo("handover", {{"message", message}});
+            }
+        };
+        auto const heldFlow = scopes::heldOutputFlow(config.outputDomainDir);
+        bool const standbyAsked = env.count(mxl_handover::env) != 0 && env.at(mxl_handover::env) == "standby";
+        mxl_handover::Handover handover{
+            mxl_handover::Handover::decide(standbyAsked, !heldFlow.empty(), heldFlow.empty() ? "of " + config.outputDomainDir : heldFlow)};
+        bool const standby = handover.is_standby();
+        // Taken by an IS-05 activation and by the freeze: no route gets between the snapshot and it.
+        std::mutex controlMu;
+
         scopes::AppState state(config.display);
         state.setOutputSettings(scopes::outputSettingsOf(config));
         if (auto const restored = scopes::loadRoute(config.stateDir))
@@ -134,23 +156,86 @@ int main(int argc, char** argv)
         }
         scopes::MediaIo io(config, state, metrics, simd.level);
         scopes::NmosNode node(config, [&](scopes::Route const& route) {
+            std::lock_guard lock{controlMu};
             state.setRoute(route);
-            if (!scopes::saveRoute(config.stateDir, route))
+            // The routes file of a standby or of a scope that handed over is the other one's.
+            if (handover.owns_state() && !scopes::saveRoute(config.stateDir, route))
             {
                 scopes::logError("routes_save_failed", {{"path", config.stateDir}});
             }
             metrics.inc("nmos_activations_total", {});
         });
         io.setFlowCallback([&](scopes::OutputFlow const& flow) { node.setOutputFlow(flow, io.domainId()); });
+        io.setHandover(&handover);
+        node.setControlGuard([&] {
+            char const* why = handover.refuses_control();
+            return why != nullptr ? std::string(why) : std::string();
+        });
+        // A standby registers in NMOS (starts its node) when told to, after the running scope
+        // deregistered: the ids are the same. Off the HTTP thread: the node takes a moment.
+        std::thread nmosStarter;
+        scopes::ScopesFunction function(store, state, controlMu,
+            scopes::ScopesFunction::Hooks{
+                .grainIndex = [&] { return io.grainIndex(); },
+                .grainRate = [&] { return io.grainRate(); },
+                .outputFlow = [&] { return io.outputFlow(); },
+                .takeOutput = [&](std::string const& flowId, scopes::Rate rate, scopes::OutputSettings const& output) { return io.takeOutput(flowId, rate, output); },
+                .applied =
+                    [&](scopes::Config const& applied) {
+                        // As Api::applied.
+                        state.setSettings(applied.display);
+                        state.setOutputSettings(scopes::outputSettingsOf(applied));
+                        scopes::setLogLevel(scopes::parseLogLevel(applied.logLevel));
+                    },
+                .registerNmos =
+                    [&] {
+                        nmosStarter = std::thread([&] {
+                            try
+                            {
+                                node.start();
+                                node.restoreRoute(state.route());
+                            }
+                            catch (std::exception const& ex)
+                            {
+                                scopes::logError("nmos_start_failed", {{"error", ex.what()}});
+                            }
+                        });
+                    },
+            });
         scopes::Api api(config, store, state, metrics, scopes::BuildInfo{simd, kNmosCompiled});
         api.setIndexPage(std::string(scopes::webui::indexHtml()));
         scopes::HttpServer http;
         try
         {
             io.start();
-            node.start();
-            node.restoreRoute(state.route());
-            http.start(config.webPort, [&](scopes::HttpRequest const& request) { return api.handle(request); });
+            if (!standby)
+            {
+                node.start();
+                node.restoreRoute(state.route());
+            }
+            http.start(config.webPort, [&](scopes::HttpRequest const& request) {
+                // The handover first: its routes, and control refused while handing over.
+                auto const reply = [](mxl_handover::Response const& r) {
+                    scopes::HttpResponse response;
+                    response.status = r.status;
+                    response.contentType = "application/json";
+                    response.body = r.body;
+                    if (r.retry_after)
+                    {
+                        response.headers.emplace_back("Retry-After", "1");
+                    }
+                    return response;
+                };
+                if (auto const r = mxl_handover::guard(handover, request.method, request.path); r.handled)
+                {
+                    return reply(r);
+                }
+                if (auto const r = mxl_handover::handle(handover, function, request.method, request.path, request.body); r.handled)
+                {
+                    return reply(r);
+                }
+                return api.handle(request);
+            });
         }
         catch (scopes::ConfigError const& ex)
         {
@@ -169,8 +254,13 @@ int main(int argc, char** argv)
         std::unique_ptr<scopes::PreviewPublisher> publisher;
         std::uint64_t previewFrames = 0;
         std::string previewEncoder;
-        if (plan.webrtc)
-        {
+        // Only the scope on air publishes its preview (the path is the same for both while
+        // handing over): a standby from when it writes, one that handed over no more.
+        auto startPreview = [&]() -> bool {
+            if (!plan.webrtc || publisher)
+            {
+                return true;
+            }
             if (plan.ownMediamtx)
             {
                 auto const yml = (std::filesystem::path(config.stateDir) / "mediamtx.yml").string();
@@ -180,7 +270,7 @@ int main(int argc, char** argv)
                 if (!file)
                 {
                     scopes::logError("mediamtx_config", {{"path", yml}, {"error", "cannot write"}});
-                    return 75;
+                    return false;
                 }
                 mediamtx = std::make_unique<scopes::ChildProcess>("mediamtx");
                 mediamtx->start({"mediamtx", yml});
@@ -199,6 +289,24 @@ int main(int argc, char** argv)
             publisher->start([&](double seconds) { metrics.observe("preview_encode_seconds", {}, seconds); });
             metrics.set("preview_publish_mode", {{"mode", plan.ownMediamtx ? "own" : "shared"}}, 1);
             metrics.inc("preview_frames_total", {}, 0);
+            return true;
+        };
+        auto stopPreview = [&] {
+            if (publisher)
+            {
+                publisher->stop();
+                publisher.reset();
+            }
+            if (mediamtx)
+            {
+                mediamtx->stop();
+                mediamtx.reset();
+            }
+        };
+        auto const onAir = [&] { return !handover.is_standby() && !handover.is_releasing(); };
+        if (onAir() && !startPreview())
+        {
+            return 75;
         }
         std::signal(SIGINT, onSignal);
         std::signal(SIGTERM, onSignal);
@@ -235,6 +343,17 @@ int main(int argc, char** argv)
                 state.setNmosUp(up);
                 metrics.set("nmos_registry_up", {}, up ? 1 : 0);
                 nextRegistry = now + std::chrono::seconds(1);
+            }
+            if (onAir() != static_cast<bool>(publisher) && plan.webrtc)
+            {
+                if (onAir())
+                {
+                    startPreview();
+                }
+                else
+                {
+                    stopPreview();
+                }
             }
             if (now >= nextEvents)
             {
@@ -291,17 +410,22 @@ int main(int argc, char** argv)
         webRun.store(false);
         webThread.join();
         http.stop();
-        if (publisher)
-        {
-            publisher->stop();
-        }
-        if (mediamtx)
-        {
-            mediamtx->stop();
-        }
+        stopPreview();
         io.stop();
+        if (nmosStarter.joinable())
+        {
+            nmosStarter.join();
+        }
+        // A standby never started its node (the ids are the running scope's); one that handed
+        // over deregisters as usual, before the new one registers.
         node.stop();
-        if (config.cleanupOnExit)
+        // The output domain and the state of a standby, or of a scope that handed over, are the
+        // other one's: kept as they are.
+        if (!handover.owns_state())
+        {
+            scopes::logInfo("handover", {{"message", "leaving the state and the output domain to the other scope"}});
+        }
+        else if (config.cleanupOnExit)
         {
             io.removeOwnDomain();
         }

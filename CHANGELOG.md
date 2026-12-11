@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0-lm.2 (unreleased, Livemotion build)
+
+### Added
+
+- **Updates without interruption** (README "Updates without interruption"): a new version started with `LM_HANDOVER=standby` next to the running scope takes over its settings, route and output flow at a grain, with no output grain missing; `GET /api/v1/handover`, `POST /api/v1/handover/freeze|load|release|activate|register|abort` from [mxl-handover](https://github.com/livemotionch/mxl-handover) v0.2.0 (C++ header vendored in `third_party/mxl_handover/`). The standby waits for the snapshot, then reads and draws without writing (warm: ready after three afterglow half-lives); a frozen scope refuses REST changes (503) and IS-05 PATCHes (400); one that handed over leaves its state and output domain to the new one at shutdown.
+- `mxl-scopes-grab` (a hash per grain of a flow) and `mxl-scopes-writer --cycle N --hold H` (a moving picture) for `tests/integration/handover.py`.
+
 ## 1.4.0-lm.1 (2026-12-08, Livemotion build)
 
 ### Added

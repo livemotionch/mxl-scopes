@@ -564,6 +564,8 @@ Startup: validate config (else 78) → state directory → SIMD level → own pr
 | Requested SIMD level missing | next level below, warning |
 | Registry down | keeps running; `/readyz` 503 with the reason |
 
+Updates without interruption (Livemotion build, README): started with `LM_HANDOVER=standby` while another process writes a flow of its output domain, the process is a standby: it waits for that process's state (settings, route, output flow), writes no grain until told the grain, registers only when told, and a process that handed over keeps the state directory and the output domain at shutdown.
+
 SIGTERM or SIGINT, within `SHUTDOWN_TIMEOUT_S`: stop HTTP, stop the preview (RTSP TEARDOWN), stop the media threads and release the MXL reader and writer, delete the IS-04 resources (node last), stop the own MediaMTX, remove the own output domain when `MXL_CLEANUP_ON_EXIT=true`, exit 143.
 
 | Code | Meaning |

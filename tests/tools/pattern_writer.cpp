@@ -56,13 +56,20 @@ int main(int argc, char** argv)
     auto const interlace = arg(argc, argv, "--interlace", "");
     bool const invalid = arg(argc, argv, "--invalid", "0") == "1";
     bool const partial = arg(argc, argv, "--partial", "0") == "1";
+    // --cycle N: N pictures, grain index i shows picture i mod N (TAI-locked, so two readers see
+    // the same picture at the same index): the level of `flat` steps through 64..940, the seed
+    // of `random` changes; the others repeat their one picture. --hold H: each picture for H
+    // frames (a scope updating at a fraction of the rate then sees the same pictures whichever
+    // frame of the H it takes).
+    int const cycle = std::max(1, std::stoi(arg(argc, argv, "--cycle", "1")));
+    int const hold = std::max(1, std::stoi(arg(argc, argv, "--hold", "1")));
     bool const interlaced = interlace == "tff" || interlace == "bff";
     if (domain.empty() || flow.empty() || !rate || !scopes::knownPattern(pattern) || width < 1 || height < 1 || (!interlace.empty() && !interlaced) ||
         (interlaced && height % 2 != 0))
     {
         std::cerr << "usage: mxl-scopes-writer --domain DIR --flow UUID [--pattern bars75|bars100|ramp|flat|random|camera|scene] [--level CODE]\n"
                      "                         [--width 1920 --height 1080 --rate 50|5994|N/D] [--label TEXT]\n"
-                     "                         [--interlace tff|bff (rate 25 or 2997)] [--invalid 1] [--partial 1]\n";
+                     "                         [--interlace tff|bff (rate 25 or 2997)] [--invalid 1] [--partial 1] [--cycle N] [--hold H]\n";
         return 2;
     }
     auto* instance = mxlCreateInstance(domain.c_str(), nullptr);
@@ -86,7 +93,12 @@ int main(int argc, char** argv)
         std::cerr << "cannot create the flow writer\n";
         return 1;
     }
-    auto const frame = scopes::packPattern(scopes::makePattern(pattern, width, height, level, 1));
+    std::vector<std::vector<std::uint8_t>> frames;
+    for (int k = 0; k < cycle; ++k)
+    {
+        int const stepped = cycle > 1 ? 64 + (940 - 64) * k / (cycle - 1) : level;
+        frames.push_back(scopes::packPattern(scopes::makePattern(pattern, width, height, stepped, static_cast<std::uint32_t>(1 + k))));
+    }
     auto const rowBytes = scopes::v210RowBytes(width);
     // MXL's grain rate: the field rate for an interlaced flow.
     mxlRational const grainRate = flowConfig.common.grainRate.numerator > 0 ? flowConfig.common.grainRate : mxlRational{rate->num, rate->den};
@@ -103,6 +115,7 @@ int main(int argc, char** argv)
         std::uint8_t* payload = nullptr;
         if (mxlFlowWriterOpenGrain(writer, index, &grain, &payload) == MXL_STATUS_OK && payload != nullptr)
         {
+            auto const& frame = frames[(interlaced ? index / 2 : index) / static_cast<std::uint64_t>(hold) % static_cast<std::uint64_t>(cycle)];
             if (interlaced)
             {
                 // Field of this grain: tff starts with the top field (even lines) on even indexes.

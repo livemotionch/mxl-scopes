@@ -308,4 +308,64 @@ std::variant<ConfigStore::UpdateResult, std::string> ConfigStore::applyLive(std:
     }
     return result;
 }
+
+ConfigStore::Layers ConfigStore::layers() const
+{
+    std::lock_guard lock{mutex_};
+    Layers out;
+    out.file = file_;
+    out.live = live_;
+    for (auto const& [key, value] : live_)
+    {
+        if (auto const it = env_.find(key); it != env_.end())
+        {
+            out.liveEnv[key] = it->second;
+        }
+    }
+    return out;
+}
+
+std::variant<ConfigStore::UpdateResult, std::string> ConfigStore::adopt(Layers const& layers, std::vector<std::string>* dropped)
+{
+    std::lock_guard lock{mutex_};
+    std::map<std::string, std::string> live;
+    for (auto const& [key, value] : layers.live)
+    {
+        auto const mine = env_.find(key);
+        auto const theirs = layers.liveEnv.find(key);
+        auto const def = findSetting(key);
+        if (def && def->apply == Apply::Live && mine != env_.end() && theirs != layers.liveEnv.end() && mine->second == theirs->second)
+        {
+            live[key] = value;
+        }
+        else if (dropped != nullptr)
+        {
+            dropped->push_back(key);
+        }
+    }
+    try
+    {
+        auto layer = env_;
+        for (auto const& [key, value] : live)
+        {
+            layer[key] = value;
+        }
+        UpdateResult result;
+        result.config = loadConfig(layer, layers.file);
+        for (auto const& [key, value] : layers.file)
+        {
+            if (file_.find(key) == file_.end() || file_.at(key) != value)
+            {
+                result.changedKeys.push_back(key);
+            }
+        }
+        file_ = layers.file;
+        live_ = std::move(live);
+        return result;
+    }
+    catch (ConfigError const& ex)
+    {
+        return std::string(ex.what());
+    }
+}
 } // namespace scopes

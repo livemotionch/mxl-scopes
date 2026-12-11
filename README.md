@@ -66,6 +66,7 @@ Environment > `SCOPES_CONFIG_FILE` (flat JSON, else `<SCOPES_STATE_DIR>/config.j
 | `GET /api/v1/traces?profile=low\|high` | WebSocket (Livemotion build): the trace of each update as values for a browser that draws the scope itself, binary messages (below); only captured while someone listens |
 | `GET`, `PUT /api/v1/config`; `GET /api/v1/config/export`, `POST /api/v1/config/import`, `GET /api/v1/config/env` | settings with their origin |
 | `/livez`, `/readyz`, `/metrics` | probes; Prometheus, prefix `mxl_scopes_` |
+| `GET /api/v1/handover`; `POST /api/v1/handover/freeze`, `/load`, `/release`, `/activate`, `/register`, `/abort` | updates without interruption (Livemotion build, below) |
 
 ### Web trace (Livemotion build)
 
@@ -76,6 +77,16 @@ Environment > `SCOPES_CONFIG_FILE` (flat JSON, else `<SCOPES_STATE_DIR>/config.j
 - `profile`: `low` up to 512 × 256 a panel, `high` up to 1024 × 512 (the brightest cell of each block). About 10 KB (low) or 40 KB (high) a message for a camera picture's luma waveform.
 - Metrics: `mxl_scopes_web_trace_encode_seconds`, `mxl_scopes_web_trace_bytes_total{profile}`.
 
+### Updates without interruption (Livemotion build)
+
+A new version (or other settings) takes over a running scope without a missing output grain, with [mxl-handover](https://github.com/livemotionch/mxl-handover) (C++ header vendored in `third_party/mxl_handover/`, v0.2.0; its README has the contract and the calls).
+
+- The new process starts with `LM_HANDOVER=standby`, the same `NMOS_SEED`, output domain and state directory, and ports of its own. It is a standby while another process writes a flow of its output domain (else it starts as usual): it opens nothing, reads nothing, does not start its NMOS node, does not save, publishes no preview, answers 503 (`Retry-After: 1`) to every request but a GET and the handover's.
+- `POST /api/v1/handover/freeze` on the running scope refuses control from then on (REST 503, IS-05 PATCH 400) and answers the snapshot: the settings (`config.json`'s keys, and the live values of keys the environment sets with the environment's value), the receiver's route (its IS-05 connection) and the output flow (id and rate). Nothing in a scope moves, so a freeze is never `busy`.
+- `POST /api/v1/handover/load` on the standby takes them over without writing a file. A live value whose key the new environment sets otherwise is dropped (a warning): the new environment wins. When this version would write another output flow (another format), it refuses the snapshot (422). Then it reads the input, opens the same output flow and draws every update without writing it; it is `ready` once its flow is open and it drew for three afterglow half-lives (at least 300 ms), so its afterglow matches the running one's.
+- `release {at}` / `activate {at}`: the running scope writes the output grains below `at`, the standby those from `at`. The one that handed over leaves `config.json`, `routes.json` and the output domain alone at SIGTERM (also with `MXL_CLEANUP_ON_EXIT=true`) and deregisters; `POST /api/v1/handover/register` starts the new one's NMOS node (same ids, the route in its IS-05 active state).
+- The afterglow (`SCOPES_AFTERGLOW_MS`) is the only state that builds up over updates. It is not handed over: the standby draws the same input from its load on, and the difference halves every `SCOPES_AFTERGLOW_MS` (with 160 ms under 1 % by the switch). Each process fades by its own clock, so with afterglow the pictures of the two are alike, not bit-identical; without it (and on a still picture) they are.
+
 ## Build
 
 ```sh
@@ -84,7 +95,7 @@ cmake --build build && ./build/unit-tests
 ./build/mxl-scopes-bench --rasters 1920x1080 --strips 64 --steps 1/1 --modes luma,rgb-parade   # engine time per update
 ```
 
-With libmxl (and `-DSCOPES_WITH_NMOS=ON -DNMOS_CPP_DIR=...`) the build adds `mxl-scopes`, `mxl-scopes-writer` (test patterns) and `mxl-scopes-sample`; `mxl-scopes` needs the FFmpeg libraries (`libavcodec-dev libavformat-dev libavutil-dev`) for the preview, and builds the web UI (`web/`, Vue 3 and Vite, one embedded HTML file) with npm when npm is there, else embeds a `web/dist/index.html` built before. `docker/Dockerfile` builds everything at the pins (a Node stage for the UI, MediaMTX from its image).
+With libmxl (and `-DSCOPES_WITH_NMOS=ON -DNMOS_CPP_DIR=...`) the build adds `mxl-scopes`, `mxl-scopes-writer` (test patterns), `mxl-scopes-sample` and `mxl-scopes-grab` (a hash of every grain of a flow); `mxl-scopes` needs the FFmpeg libraries (`libavcodec-dev libavformat-dev libavutil-dev`) for the preview, and builds the web UI (`web/`, Vue 3 and Vite, one embedded HTML file) with npm when npm is there, else embeds a `web/dist/index.html` built before. `docker/Dockerfile` builds everything at the pins (a Node stage for the UI, MediaMTX from its image).
 
 ## Lab run
 
@@ -109,8 +120,9 @@ Route the receiver "Scopes In Video" over IS-05, open `http://<host>:8170/`, and
 
 ## Tests
 
-- `./build/unit-tests`: the engine (SIMD = scalar byte for byte, threads, cell widths), measurements, key, preview plan and scaler, widgets, API, config.
+- `./build/unit-tests`: the engine (SIMD = scalar byte for byte, threads, cell widths), measurements, key, preview plan and scaler, widgets, API, config, the handover (snapshot, settings taken over, freeze to register, the held output flow).
 - `tests/integration/scope.sh` and `tests/integration/preview.sh` (MediaMTX release binary): the process with MXL, NMOS, the output, the preview and the widget routes.
+- `python3 tests/integration/handover.py build`: updates without interruption with two (to four) real processes on real MXL flows: every output grain across each switch read, none missing or invalid; a still picture bit-identical across the switch, a moving one only pictures the old process drew; settings, route, registration; an aborted handover.
 - `tests/nmos/amwa.sh off build/mxl-scopes`: AMWA IS-04-01, IS-05-01, IS-05-02 and BCP-007-03-01 with an nmos-cpp registry (CI); every non-Pass result is listed with its reason in `tests/nmos/amwa-expected-off.json`.
 
 ## Exit codes

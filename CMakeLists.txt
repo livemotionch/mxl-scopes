@@ -72,6 +72,7 @@ add_library(scopes-core STATIC
     src/scope/scheduler.cpp
     src/scope/cpu/dispatch.cpp
     src/app/state.cpp
+    src/app/handover.cpp
     src/ops/metrics.cpp
     src/ops/httpserver.cpp
     src/ops/api.cpp
@@ -144,6 +145,7 @@ if(SCOPES_BUILD_TESTS)
         tests/unit/test_api.cpp
         tests/unit/test_http.cpp
         tests/unit/test_webtrace.cpp
+        tests/unit/test_handover.cpp
     )
     target_link_libraries(unit-tests PRIVATE scopes-core)
     target_compile_options(unit-tests PRIVATE ${SCOPES_WARNINGS})
@@ -212,11 +214,13 @@ if(mxl_FOUND)
             CXX_STANDARD_REQUIRED ON
             COMPILE_OPTIONS "-w")
     endif()
-    # Test tools: a pattern writer (bars, ramp, flat, random) and an output sampler.
+    # Test tools: a pattern writer (bars, ramp, flat, random), an output sampler and a grain grabber.
     add_executable(mxl-scopes-writer tests/tools/pattern_writer.cpp)
     target_link_libraries(mxl-scopes-writer PRIVATE scopes-core mxl::mxl)
     add_executable(mxl-scopes-sample tests/tools/sample_flow.cpp)
     target_link_libraries(mxl-scopes-sample PRIVATE mxl::mxl)
+    add_executable(mxl-scopes-grab tests/tools/grab_flow.cpp)
+    target_link_libraries(mxl-scopes-grab PRIVATE mxl::mxl)
 else()
     message(STATUS "libmxl not found: building scopes-core, unit tests and the benchmark only")
 endif()

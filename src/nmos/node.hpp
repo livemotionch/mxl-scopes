@@ -30,6 +30,9 @@ public:
     // Shows a route restored at start in the receiver's IS-05 active and staged documents and
     // its IS-04 subscription. Does not call the route callback.
     void restoreRoute(Route const& route);
+    // Why IS-05 changes are refused now (empty: they are not): a scope handing over, or a
+    // standby (src/app/handover.hpp). A refused PATCH answers 400 with the reason. Set before start().
+    void setControlGuard(std::function<std::string()> refuses);
 
 private:
     struct Impl;
